@@ -1,0 +1,25 @@
+---
+# Fork-only workflow: build just the Windows AMD64 installer for the paddle change.
+name: Windows Paddles Build
+permissions: {}
+
+on:
+  push:
+    branches:
+      - paddles-generic
+  workflow_dispatch:
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Windows
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-windows.yml
+    with:
+      publish_release: 'false'
+      release_commit: ${{ github.sha }}
+      release_version: ''
