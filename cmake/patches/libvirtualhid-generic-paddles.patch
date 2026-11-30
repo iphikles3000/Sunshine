@@ -1,0 +1,149 @@
+diff --git a/src/core/gamepad_adapter.cpp b/src/core/gamepad_adapter.cpp
+index 9be266c..7500a55 100644
+--- a/src/core/gamepad_adapter.cpp
++++ b/src/core/gamepad_adapter.cpp
+@@ -90,6 +90,8 @@ namespace lvh {
+     support.supports_battery = profile.capabilities.supports_battery;
+     support.supports_misc1_button = supports_common_misc1_button(profile.gamepad_kind);
+     support.supports_touchpad_button = profile.capabilities.supports_touchpad;
++    // The Generic Controller exposes four rear paddles as HID buttons 17-20.
++    support.supported_rear_paddle_count = profile.gamepad_kind == GamepadProfileKind::generic ? 4U : 0U;
+ 
+     return support;
+   }
+diff --git a/src/core/profiles.cpp b/src/core/profiles.cpp
+index 6b08624..0833917 100644
+--- a/src/core/profiles.cpp
++++ b/src/core/profiles.cpp
+@@ -21,12 +21,17 @@ namespace lvh::profiles {
+ 
+     constexpr std::uint8_t standard_button_count = 16;
+ 
++    constexpr std::uint8_t standard_paddle_count = 4;
++
+     constexpr std::uint8_t common_axis_count = 6;
+ 
+     constexpr std::size_t common_button_bytes = 2;
+ 
+     constexpr std::size_t common_report_size = 1 + common_button_bytes + common_axis_count;
+ 
++    // Generic Controller: common report plus one byte for the four rear paddles.
++    constexpr std::size_t standard_report_size = 1 + common_button_bytes + common_axis_count + 1;
++
+     constexpr std::size_t common_output_report_size = 5;
+ 
+     constexpr std::size_t pid_rumble_payload_size = 8;
+@@ -417,6 +422,29 @@ namespace lvh::profiles {
+         0x35,  // Usage (Rz)
+         0x81,
+         0x02,  // Input (Data,Var,Abs)
++        // Rear paddles: buttons 17-20 in one extra byte after the axes.
++        0x05,
++        0x09,  // Usage Page (Button)
++        0x19,
++        static_cast<std::uint8_t>(standard_button_count + 1U),  // Usage Minimum (Button 17)
++        0x29,
++        static_cast<std::uint8_t>(standard_button_count + standard_paddle_count),  // Usage Maximum (Button 20)
++        0x15,
++        0x00,  // Logical Minimum (0)
++        0x25,
++        0x01,  // Logical Maximum (1)
++        0x75,
++        0x01,  // Report Size (1)
++        0x95,
++        standard_paddle_count,  // Report Count (4)
++        0x81,
++        0x02,  // Input (Data,Var,Abs)
++        0x75,
++        0x01,  // Report Size (1)
++        0x95,
++        static_cast<std::uint8_t>(8U - standard_paddle_count),  // Report Count (4)
++        0x81,
++        0x03,  // Input (Const,Var,Abs) padding
+       };
+ 
+       if (supports_rumble) {
+@@ -1931,6 +1959,7 @@ namespace lvh::profiles {
+         version,
+         capabilities
+       );
++      profile.input_report_size = standard_report_size;
+       profile.report_descriptor =
+         make_standard_gamepad_report_descriptor(profile.report_id, profile.capabilities.supports_rumble);
+       if (profile.capabilities.supports_rumble) {
+diff --git a/src/core/report.cpp b/src/core/report.cpp
+index 9ba47aa..97683b0 100644
+--- a/src/core/report.cpp
++++ b/src/core/report.cpp
+@@ -1201,7 +1201,7 @@ namespace lvh::reports {
+     const DeviceProfile &profile,
+     const GamepadState &state
+   ) {
+-    constexpr std::size_t standard_report_size = 9;
++    constexpr std::size_t standard_report_size = 10;
+     if (profile.input_report_size < standard_report_size) {
+       return {};
+     }
+@@ -1219,6 +1219,19 @@ namespace lvh::reports {
+     report.push_back(normalize_trigger(normalized.left_trigger));
+     report.push_back(normalize_trigger(normalized.right_trigger));
+ 
++    // Rear paddles 1-4 as bits 0-3 (HID buttons 17-20).
++    {
++      using enum GamepadButton;
++      auto paddle_bits = std::uint8_t {};
++      const std::array paddles {paddle1, paddle2, paddle3, paddle4};
++      for (std::size_t index = 0; index < paddles.size(); ++index) {
++        if (normalized.buttons.test(paddles[index])) {
++          paddle_bits |= static_cast<std::uint8_t>(1U << index);
++        }
++      }
++      report.push_back(paddle_bits);
++    }
++
+     report.resize(profile.input_report_size, 0);
+     return report;
+   }
+diff --git a/tests/unit/test_gamepad_adapter.cpp b/tests/unit/test_gamepad_adapter.cpp
+index c792b61..a9b9edd 100644
+--- a/tests/unit/test_gamepad_adapter.cpp
++++ b/tests/unit/test_gamepad_adapter.cpp
+@@ -242,8 +242,9 @@ TEST(GamepadAdapterTest, RejectsUnsupportedPartialUpdates) {
+   EXPECT_EQ(adapter.clear_battery().code(), lvh::ErrorCode::unsupported_profile);
+   EXPECT_EQ(adapter.clear_touchpad_contact(0).code(), lvh::ErrorCode::unsupported_profile);
+   EXPECT_EQ(adapter.set_button(lvh::GamepadButton::touchpad, true).code(), lvh::ErrorCode::unsupported_profile);
+-  EXPECT_EQ(adapter.set_button(lvh::GamepadButton::paddle1, true).code(), lvh::ErrorCode::unsupported_profile);
+   EXPECT_EQ(adapter.gamepad()->submit_count(), 1U);
++  // The Generic Controller exposes four rear paddles.
++  EXPECT_TRUE(adapter.set_button(lvh::GamepadButton::paddle1, true).ok());
+ }
+ 
+ TEST(GamepadAdapterTest, RejectsInvalidCreationAndClosedAdapterUpdates) {
+diff --git a/tests/unit/test_report.cpp b/tests/unit/test_report.cpp
+index d51fc66..1d04ab7 100644
+--- a/tests/unit/test_report.cpp
++++ b/tests/unit/test_report.cpp
+@@ -136,6 +136,23 @@ TEST(ReportTest, PacksStandardGamepadReport) {
+   EXPECT_EQ(report[6], 191);  // Right stick Y.
+   EXPECT_EQ(report[7], 64);  // Left trigger.
+   EXPECT_EQ(report[8], 255);  // Right trigger.
++  EXPECT_EQ(report[9], 0x00);  // No rear paddles.
++}
++
++TEST(ReportTest, PacksStandardGamepadPaddles) {
++  auto profile = lvh::profiles::generic_gamepad();
++
++  lvh::GamepadState state;
++  state.buttons.set(lvh::GamepadButton::paddle1);
++  state.buttons.set(lvh::GamepadButton::paddle3);
++  state.buttons.set(lvh::GamepadButton::paddle4);
++
++  const auto report = lvh::reports::pack_input_report(profile, state);
++
++  ASSERT_EQ(report.size(), 10U);
++  EXPECT_EQ(report[1], 0x00);
++  EXPECT_EQ(report[2], 0x00);
++  EXPECT_EQ(report[9], 0x0D);  // Paddles 1, 3 and 4.
+ }
+ 
+ TEST(ReportTest, PacksXboxGipReport) {

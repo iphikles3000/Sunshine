@@ -80,6 +80,8 @@ CPMDeclarePackage(libvirtualhid
         # Windows compiles a source file from this submodule.
         GIT_SUBMODULES third-party/lizardbyte-common
         GIT_SUBMODULES_RECURSE FALSE
+        # Local change: expose four rear paddles on the Generic Controller (HID buttons 17-20).
+        PATCHES "${CMAKE_CURRENT_LIST_DIR}/cmake/patches/libvirtualhid-generic-paddles.patch"
 )
 
 # moonlight-common-c
